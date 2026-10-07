@@ -1490,9 +1490,232 @@ function matchesActiveFilter(entry) {
   return activeTypeFilter === "All" || entry.category === activeTypeFilter;
 }
 
+/* --- Result ranking -------------------------------------------------------
+   Ranking only orders the matches; which entries match is decided above and
+   is unchanged. From strongest to weakest signal:
+     1. Whole words beat partial ones: for "Fatalis", "Fatalis" outranks
+        "fatalistic" (extra letters make it a different word). A match at the
+        start of a word ("Rath" in "Rathalos") beats one inside a word.
+     2. Word order, when several words are searched: the exact phrase
+        ("hello world, hahah") beats all words in typed order ("hello to the
+        world"), which beats the words out of order ("the world says hello").
+     3. The existing name / speaker / file boosts.
+   Japanese and Chinese text has no spaces, so word boundaries are only
+   checked next to letters of space-separated scripts. */
+const SEARCH_FIELD_SEPARATOR = "\u0001";
+const RANK_WORD_CHAR = /[\p{L}\p{N}]/u;
+const RANK_UNSPACED_CHAR = /[぀-ヿㇰ-ㇿ㐀-䶿一-鿿豈-﫿ｦ-ﾟ]/;
+const RANK_TEXT_OPERATORS = new Set(["text", "dialogue"]);
+const RANK_FILTER_OPERATORS = new Set(["name", "id", "file", "category", "family", "npc", "speaker"]);
+
+function isRankWordChar(ch) {
+  if (!ch) return false;
+  const code = ch.charCodeAt(0);
+
+  // Fast path for plain ASCII, which is nearly every boundary checked.
+  if (code < 128) {
+    return (code >= 97 && code <= 122) || (code >= 48 && code <= 57) || (code >= 65 && code <= 90);
+  }
+
+  return RANK_WORD_CHAR.test(ch) && !RANK_UNSPACED_CHAR.test(ch);
+}
+
+function escapeRankRegex(value) {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+// Words / phrases of the query that rank against the entry text, in typed
+// order, plus those that rank against names (name: operator).
+let rankPlanCache = { tokens: null, plan: null };
+
+function getRankPlan(tokens) {
+  if (rankPlanCache.tokens === tokens) return rankPlanCache.plan;
+
+  const textUnits = [];
+  const nameUnits = [];
+
+  for (const token of tokens) {
+    const value = String(token.value || "").toLowerCase().trim();
+    if (!value) continue;
+
+    const isText = RANK_TEXT_OPERATORS.has(token.operator) || !RANK_FILTER_OPERATORS.has(token.operator);
+    if (!isText && token.operator !== "name") continue;
+
+    // A quoted phrase is one unit; a plain value is matched word by word.
+    const units = token.exact ? [value.replace(/\s+/g, " ")] : value.split(/\s+/).filter(Boolean);
+    (isText ? textUnits : nameUnits).push(...units);
+  }
+
+  let phraseRegex = null;
+
+  if (textUnits.length > 1) {
+    // Between two words only spaces / punctuation may appear (never another
+    // word, and never a different field). Next to unspaced scripts the gap
+    // may be empty.
+    const pattern = textUnits.map((unit, index) => {
+      const escaped = escapeRankRegex(unit).replace(/ /g, "[^\\p{L}\\p{N}\\u0001]+");
+      if (!index) return escaped;
+      const previous = textUnits[index - 1];
+      const tight = RANK_UNSPACED_CHAR.test(previous.slice(-1)) || RANK_UNSPACED_CHAR.test(unit[0]);
+      return `[^\\p{L}\\p{N}\\u0001]${tight ? "*" : "+"}${escaped}`;
+    }).join("");
+
+    try {
+      phraseRegex = new RegExp(pattern, "gu");
+    } catch {
+      phraseRegex = null;
+    }
+  }
+
+  const plan = {
+    textUnits,
+    nameUnits,
+    phraseRegex,
+    fullText: textUnits.join(" ")
+  };
+
+  rankPlanCache = { tokens, plan };
+  return plan;
+}
+
+// 2 = whole word, 1 = start of a word, 0 = inside a word, -1 = absent.
+function getMatchBoundaryQuality(haystack, start, length) {
+  const first = haystack[start];
+  const last = haystack[start + length - 1];
+  const leftOk = !isRankWordChar(first) || !isRankWordChar(haystack[start - 1]);
+  const rightOk = !isRankWordChar(last) || !isRankWordChar(haystack[start + length]);
+
+  if (leftOk && rightOk) return 2;
+  return leftOk ? 1 : 0;
+}
+
+function getUnitMatchQuality(haystack, unit) {
+  let best = -1;
+  let index = haystack.indexOf(unit);
+  // Very short searches ("a") occur dozens of times per text; looking at the
+  // first few hundred occurrences is plenty to judge the entry.
+  let budget = 60;
+
+  while (index !== -1 && budget-- > 0) {
+    const quality = getMatchBoundaryQuality(haystack, index, unit.length);
+    if (quality > best) best = quality;
+    if (best === 2) break;
+    index = haystack.indexOf(unit, index + 1);
+  }
+
+  return best;
+}
+
+// 3 = exact phrase of whole words, 2 = exact phrase with partial words,
+// 1 = all words in typed order within one field, 0 = otherwise.
+function getWordOrderTier(haystack, plan) {
+  const units = plan.textUnits;
+  if (units.length < 2) return 0;
+
+  if (plan.phraseRegex) {
+    let phraseTier = 0;
+    plan.phraseRegex.lastIndex = 0;
+    let match;
+
+    while ((match = plan.phraseRegex.exec(haystack))) {
+      const tier = getMatchBoundaryQuality(haystack, match.index, match[0].length) === 2 ? 3 : 2;
+      if (tier > phraseTier) phraseTier = tier;
+      if (phraseTier === 3) break;
+      plan.phraseRegex.lastIndex = match.index + 1;
+    }
+
+    if (phraseTier) return phraseTier;
+  }
+
+  let segmentStart = 0;
+
+  while (segmentStart <= haystack.length) {
+    let segmentEnd = haystack.indexOf(SEARCH_FIELD_SEPARATOR, segmentStart);
+    if (segmentEnd === -1) segmentEnd = haystack.length;
+
+    let position = segmentStart;
+    let inOrder = true;
+
+    for (const unit of units) {
+      const index = haystack.indexOf(unit, position);
+      if (index === -1 || index + unit.length > segmentEnd) {
+        inOrder = false;
+        break;
+      }
+      position = index + unit.length;
+    }
+
+    if (inOrder) return 1;
+    segmentStart = segmentEnd + 1;
+  }
+
+  return 0;
+}
+
 function getSearchRelevance(entry, tokens) {
   if (!tokens.length) return 0;
 
+  const plan = getRankPlan(tokens);
+  const textHaystack = entry.searchTextLower || "";
+  const nameHaystack = entry.searchNameLower || "";
+
+  let wordQuality = 0;
+  for (const unit of plan.textUnits) wordQuality += Math.max(0, getUnitMatchQuality(textHaystack, unit));
+  for (const unit of plan.nameUnits) wordQuality += Math.max(0, getUnitMatchQuality(nameHaystack, unit));
+
+  const orderTier = getWordOrderTier(textHaystack, plan);
+
+  let boost = 0;
+
+  if (plan.fullText) {
+    // An entry whose name or whole text is exactly the search ("Fatalis",
+    // or a Rise card that just says "Rathalos") leads its tier.
+    const queryLength = plan.fullText.length;
+    if (nameHaystack && hasWholeLine(nameHaystack, plan.fullText)) {
+      boost += 3000;
+    } else if (getPlainRankText(entry.text, queryLength) === plan.fullText ||
+               getPlainRankText(entry.textJp, queryLength) === plan.fullText) {
+      boost += 3000;
+    }
+
+    // Focused matches first: the shorter the card's main text, the more of
+    // it is about the search ("Rathalos" before a long quest blurb).
+    const mainText = entry.searchNameEn || entry.name || entry.text || entry.textJp || "";
+    boost += Math.round(400 * queryLength / Math.max(queryLength, String(mainText).length));
+  }
+
+  boost += getLegacySearchBoost(entry, tokens);
+
+  // orderTier (0-3) never outweighs one step of wordQuality.
+  return (wordQuality * 4 + orderTier) * 20000 + Math.min(boost, 19999);
+}
+
+// True when one "\n"-separated line of the haystack is exactly the value.
+function hasWholeLine(haystack, value) {
+  let index = haystack.indexOf(value);
+
+  while (index !== -1) {
+    const end = index + value.length;
+    if ((index === 0 || haystack[index - 1] === "\n") && (end === haystack.length || haystack[end] === "\n")) {
+      return true;
+    }
+    index = haystack.indexOf(value, index + 1);
+  }
+
+  return false;
+}
+
+// Text without markup tags, lowercased - only for texts short enough to
+// possibly equal the search, so long texts cost nothing.
+function getPlainRankText(value, queryLength) {
+  const text = String(value || "");
+  if (!text || text.length < queryLength || text.length > queryLength + 80) return "";
+  // Without markup, only a text of (nearly) the same length can be equal.
+  if (text.length > queryLength + 4 && !text.includes("<")) return "";
+  return text.replace(/<[^>]*>/g, "").replace(/\s+/g, " ").trim().toLowerCase();
+}
+
+function getLegacySearchBoost(entry, tokens) {
   let score = 0;
 
   for (const token of tokens) {
@@ -4237,7 +4460,9 @@ function addSearchFields(entry) {
   entry.jsonMonster?.species
 ]
   .filter(Boolean)
-  .join("\n");
+  // Fields are joined with a character no search can contain, so matching
+  // is unchanged and ranking can tell where one field ends.
+  .join(SEARCH_FIELD_SEPARATOR);
 
 return {
   ...entry,
