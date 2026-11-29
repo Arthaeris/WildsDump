@@ -86,6 +86,16 @@ const GAME_SHORT_NAMES = {
   tri: "Tri"
 };
 
+// "All languages" mode (languages.js). Every hook into it below is skipped
+// while the mode is off, so the app works exactly as without it.
+function isAllLanguagesOn() {
+  return typeof ALL_LANGS !== "undefined" && ALL_LANGS === true;
+}
+
+function isLanguageSearchOn() {
+  return typeof languageSearchActive !== "undefined" && languageSearchActive === true;
+}
+
 let ACTIVE_GAME = "wilds";
 
 try {
@@ -387,7 +397,8 @@ function findAcrossMatches(name) {
         name: entry.text.trim(),
         text: hasDescription ? next.text : "",
         nameJp: entry.textJp || "",
-        textJp: hasDescription ? next.textJp || "" : ""
+        textJp: hasDescription ? next.textJp || "" : "",
+        descriptionEntry: hasDescription ? next : null
       };
     }
 
@@ -558,6 +569,7 @@ function renderAcross(name) {
               ${textJp ? `<div class="across-text">${formatEntryText(textJp, {})}</div>` : ""}
             </details>
           ` : ""}
+          ${isAllLanguagesOn() ? renderAcrossLanguage(match, key) : ""}
         </div>
       `;
     }).join("");
@@ -585,6 +597,36 @@ function renderAcross(name) {
     ${missing.length && found.length ? `
       <p class="across-missing">Not found in ${missing.map(key => escapeHtml(GAME_SHORT_NAMES[key])).join(", ")}.</p>
     ` : ""}
+  `;
+}
+
+// All languages mode: the chosen language under each game's text.
+function renderAcrossLanguage(match, game) {
+  const code = displayLang;
+  if (code === "en" || code === "jp" || !getGameLanguages(game).includes(code)) return "";
+
+  const language = LANGUAGE_BY_CODE.get(code);
+  let name = "";
+  let text = "";
+
+  if (match.entry.name) {
+    const view = getLanguageView(match.entry, code);
+    name = view?.name || "";
+    text = view?.text || "";
+  } else {
+    name = getLanguageView(match.entry, code)?.text || "";
+    text = match.descriptionEntry ? getLanguageView(match.descriptionEntry, code)?.text || "" : "";
+  }
+
+  text = getCleanText(text, game);
+  if (!name && !text) return "";
+
+  return `
+    <details class="across-jp across-lang" open lang="${escapeAttribute(language.html)}">
+      <summary>${escapeHtml(language.label)}</summary>
+      ${name ? `<div class="across-name">${escapeHtml(cleanAcrossName(name))}</div>` : ""}
+      ${text ? `<div class="across-text">${formatEntryText(text, {})}</div>` : ""}
+    </details>
   `;
 }
 
@@ -668,6 +710,8 @@ function buildRouteHash() {
     if (view.entityType) params.set("et", view.entityType);
     if (view.file) params.set("f", view.file);
   }
+
+  if (isAllLanguagesOn()) params.set("l", displayLang);
 
   return "#" + params.toString();
 }
@@ -764,6 +808,7 @@ function buildEntryLink(entry) {
   params.set("g", entry.game || ACTIVE_GAME);
   params.set("q", `file:"${entry.sourceFile}" id:"${entry.id}"`);
   params.set("e", getEntryRef(entry));
+  if (isAllLanguagesOn()) params.set("l", displayLang);
   return `${location.origin}${location.pathname}#${params.toString()}`;
 }
 
@@ -1432,6 +1477,17 @@ function getSearchMatches(tokens) {
 }
 
 function entryMatchesSearchToken(entry, token) {
+  // All languages mode: texts and names are also searched in every loaded
+  // language; the other operators continue below as usual.
+  if (isLanguageSearchOn()) {
+    const extra = getLanguageSearchText(entry);
+
+    if (extra) {
+      const matched = matchTokenInLanguages(entry, token, extra);
+      if (matched !== null) return matched;
+    }
+  }
+
   const op = token.operator;
   const value = token.value;
 
@@ -1504,7 +1560,10 @@ function matchesActiveFilter(entry) {
    checked next to letters of space-separated scripts. */
 const SEARCH_FIELD_SEPARATOR = "\u0001";
 const RANK_WORD_CHAR = /[\p{L}\p{N}]/u;
-const RANK_UNSPACED_CHAR = /[぀-ヿㇰ-ㇿ㐀-䶿一-鿿豈-﫿ｦ-ﾟ]/;
+// Scripts written without spaces between words (Japanese, Chinese, Thai),
+// or with particles attached to words (Korean): no word boundary checks.
+// Written as \u escapes so no editor can change the characters.
+const RANK_UNSPACED_CHAR = /[\u0e00-\u0e7f\u1100-\u11ff\u3040-\u30ff\u3130-\u318f\u31f0-\u31ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af\uf900-\ufaff\uff66-\uff9f]/;
 const RANK_TEXT_OPERATORS = new Set(["text", "dialogue"]);
 const RANK_FILTER_OPERATORS = new Set(["name", "id", "file", "category", "family", "npc", "speaker"]);
 
@@ -1656,8 +1715,16 @@ function getSearchRelevance(entry, tokens) {
   if (!tokens.length) return 0;
 
   const plan = getRankPlan(tokens);
-  const textHaystack = entry.searchTextLower || "";
-  const nameHaystack = entry.searchNameLower || "";
+  let textHaystack = entry.searchTextLower || "";
+  let nameHaystack = entry.searchNameLower || "";
+
+  // All languages mode: matches in other languages rank like English ones.
+  const extra = isLanguageSearchOn() ? getLanguageSearchText(entry) : null;
+
+  if (extra) {
+    textHaystack += SEARCH_FIELD_SEPARATOR + extra.text;
+    if (extra.name) nameHaystack += "\n" + extra.name;
+  }
 
   let wordQuality = 0;
   for (const unit of plan.textUnits) wordQuality += Math.max(0, getUnitMatchQuality(textHaystack, unit));
@@ -2548,8 +2615,13 @@ function renderEntry(entry) {
   ], entry.game);
 
   // The Japanese version (and the copy texts) are built when needed, from
-  // the entry itself - see getCardLanguageData.
-  const en = getEntryPresentation(entry, "en");
+  // the entry itself - see getCardLanguageData. In the All languages mode
+  // a card opens in the chosen language.
+  const cardLang = isAllLanguagesOn() ? getCardInitialLang(entry) : "en";
+  const en = getEntryPresentation(entry, cardLang);
+  const languageButton = isAllLanguagesOn() && entryHasLanguages(entry)
+    ? renderLanguagePill(entry, cardLang)
+    : "";
 
   const hasJp = Boolean(entry.textJp || entry.rawJp || entry.nameJp);
   const jsonMeta =
@@ -2565,13 +2637,13 @@ function renderEntry(entry) {
       class="entry"
       ${IS_COMBINED && entry.game ? `data-game="${escapeAttribute(entry.game)}"` : ""}
       data-mode="${escapeAttribute(defaultCardMode)}"
-      data-lang="en"
+      data-lang="${escapeAttribute(cardLang)}"${languageButton ? getCardLanguageAttributes(cardLang) : ""}
       data-card-key="${getCardKey(entry)}"
     >
       <div class="entry-actions">
         ${entry.isRejected ? '<span class="tag-badge">Rejected ID</span>' : ""}
         ${entry.isDialogue ? '<span class="tag-badge">Dialogue</span>' : ""}
-        ${hasJp ? '<button class="lang-btn" type="button" data-lang-toggle>JP</button>' : ""}
+        ${languageButton || (hasJp ? '<button class="lang-btn" type="button" data-lang-toggle>JP</button>' : "")}
         <button class="copy-btn" type="button">Copy</button>
       </div>
 
@@ -2603,8 +2675,8 @@ function renderEntry(entry) {
           : ""
       }
 
-      <div class="entry-text entry-text-ids">${formatEntryText(withoutRepeatedId(en.textIds, en.headerId), { linkify: true, highlightTerms: currentHighlightTerms })}</div>
-      <div class="entry-text entry-text-clean">${formatEntryText(en.textClean, { linkify: true, highlightTerms: currentHighlightTerms })}</div>
+      <div class="entry-text entry-text-ids">${formatEntryText(withoutRepeatedId(en.textIds, en.headerId), { linkify: cardLang === "en", highlightTerms: currentHighlightTerms })}</div>
+      <div class="entry-text entry-text-clean">${formatEntryText(en.textClean, { linkify: cardLang === "en", highlightTerms: currentHighlightTerms })}</div>
       <div class="entry-text entry-text-code">${formatEntryText(en.visualCode, { highlightTerms: currentHighlightTerms })}</div>
       
       ${jsonMeta}
@@ -3536,6 +3608,8 @@ function updateEntryLanguage(card, lang) {
   if (langBtn) {
     langBtn.textContent = lang === "jp" ? "EN" : "JP";
   }
+
+  if (entry && isAllLanguagesOn()) syncLanguagePill(card, entry, lang);
 }
 
 function renderFullDialogue(group) {
@@ -3590,6 +3664,12 @@ function renderFullDialogue(group) {
 
 function getCopyTextWithIds(entry) {
   const label = entry.rejectedId || entry.id;
+
+  // All languages mode: the full dialogue reads in the chosen language.
+  if (isAllLanguagesOn() && entryHasLanguages(entry)) {
+    return `[${label}] ${getEntryTextInLanguage(entry, displayLang)}`.trim();
+  }
+
   return `[${label}] ${entry.text || entry.raw || ""}`.trim();
 }
 
@@ -4161,7 +4241,10 @@ function getCardCopyText(card) {
   const entry = getCardEntry(card);
 
   if (entry) {
-    const data = getCardLanguageData(entry, card.dataset.lang === "jp" ? "jp" : "en");
+    const lang = card.dataset.lang === "jp"
+      ? "jp"
+      : isAllLanguagesOn() ? card.dataset.lang || "en" : "en";
+    const data = getCardLanguageData(entry, lang);
     if (mode === "clean") return decodeHtml(data.copyClean || "");
     if (mode === "code") return decodeHtml(data.copyCode || "");
     return decodeHtml(data.copyIds || "");
@@ -4249,7 +4332,12 @@ function mergeLocalizedEntries(enEntries, jpEntries) {
 function getEntryPresentation(entry, lang = "en") {
   const isJp = lang === "jp";
 
-  const name = isJp && entry.nameJp
+  // An extra language (All languages mode); English where it has none.
+  const extra = lang !== "en" && !isJp && isAllLanguagesOn() ? getLanguageView(entry, lang) : null;
+
+  const name = extra && extra.name
+    ? extra.name
+    : isJp && entry.nameJp
     ? entry.nameJp
     : entry.name || (
       entry.isDialogue
@@ -4257,7 +4345,9 @@ function getEntryPresentation(entry, lang = "en") {
         : ""
     );
 
-  const baseText = isJp
+  const baseText = extra && extra.text
+    ? extra.text
+    : isJp
     ? (entry.textJp || entry.rawJp || entry.text || entry.raw || "")
     : (entry.text || entry.raw || entry.textJp || entry.rawJp || "");
 
@@ -4839,6 +4929,7 @@ async function loadAllDumps() {
   render();
   applyInitialRoute();
   finishLoadProgress();
+  if (typeof onBaseDataReady === "function") onBaseDataReady();
 }
 
 function nextFrame() {
@@ -4882,6 +4973,7 @@ async function loadDump() {
     updateMenuAvailability();
     render();
     applyInitialRoute();
+    if (typeof onBaseDataReady === "function") onBaseDataReady();
 
     if (needsCacheWrite) {
       // Persist after first paint - the cache is a pure optimization.
@@ -5075,7 +5167,13 @@ cardControls.addEventListener("click", event => {
 });
 
 copySearchResultsBtn.addEventListener("click", () => {
-  const block = entry => "```\n" + getCleanText(entry.text, entry.game || ACTIVE_GAME) + "\n```";
+  const block = entry => {
+    // All languages mode: each result in the chosen language.
+    const text = isAllLanguagesOn() && entryHasLanguages(entry)
+      ? getEntryTextInLanguage(entry, displayLang)
+      : entry.text;
+    return "```\n" + getCleanText(text, entry.game || ACTIVE_GAME) + "\n```";
+  };
 
   // Combined mode: grouped under a heading per game.
   const text = IS_COMBINED
@@ -5397,6 +5495,7 @@ if ("serviceWorker" in navigator && (location.protocol === "https:" || location.
     applyTheme(getSavedTheme());
     restoreSavedSettings();
     applyGameChrome();
+    if (typeof initLanguageControls === "function") initLanguageControls();
 
     // Combined mode: show the progress panel right away.
     if (IS_COMBINED) {

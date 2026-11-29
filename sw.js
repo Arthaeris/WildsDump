@@ -22,7 +22,8 @@ const APP_SHELL = [
   "./compare.js",
   "./diff.js",
   "./wilds-json-data.js",
-  "./parse-worker.js"
+  "./parse-worker.js",
+  "./languages.js"
 ];
 
 self.addEventListener("install", event => {

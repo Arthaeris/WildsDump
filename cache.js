@@ -57,7 +57,8 @@ async function wildsCachePut(key, value) {
 
       keysRequest.onsuccess = () => {
         for (const existing of keysRequest.result || []) {
-          if (!WILDS_CACHE_GAME_KEYS.includes(existing)) {
+          // "lang:<game>:<language>" slots belong to the All languages mode.
+          if (!WILDS_CACHE_GAME_KEYS.includes(existing) && !String(existing).startsWith("lang:")) {
             store.delete(existing);
           }
         }

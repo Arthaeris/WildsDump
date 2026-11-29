@@ -50,6 +50,20 @@
         </span>
         <span class="switch-track" aria-hidden="true"><span class="switch-thumb"></span></span>
       </button>
+
+      <button id="allLangsToggle" class="all-games-switch all-langs-switch" type="button" role="switch" aria-checked="false">
+        <span class="all-games-switch-text">
+          <strong>All languages</strong>
+          <small>Read and search every language</small>
+        </span>
+        <span class="switch-track" aria-hidden="true"><span class="switch-thumb"></span></span>
+      </button>
+
+      <!-- All languages mode only (see languages.js) -->
+      <button id="downloadLanguagesBtn" class="menu-item download-langs-btn" type="button" hidden>
+        <span>⇣ Download all languages</span>
+        <small>For offline use and searching every language</small>
+      </button>
     </div>
 
     <div class="menu-section">
@@ -114,6 +128,9 @@
         About
       </button>
     </div>
+
+    <!-- All languages mode only: filled by languages.js -->
+    <div id="langBar" class="lang-bar" hidden></div>
 
     <p id="appTagline" hidden>
       Search Monster Hunter Wilds text, dialogue, items, weapons, quests,
@@ -371,6 +388,16 @@
               shows it as a code block, ready to paste.</dd>
             <dt>JP</dt>
             <dd>Switches a card to the Japanese text, where available.</dd>
+            <dt>All languages</dt>
+            <dd>Turn on "All languages" in the menu to read Wilds, Rise and World
+              in every language they were released in. Pick a language in the
+              bar under the title to switch every card. A card's language button
+              opens its own language list, and swiping a card left or right steps
+              through its languages. Each language downloads the first time you pick
+              it and is then saved for offline use; searches also look through every
+              language you've downloaded. "Download all languages" in the menu gets
+              them all at once. Cards without text in a language show English, marked
+              "EN". GU, 4U and Tri exist only in English.</dd>
           </dl>
         </article>
       </div>
@@ -430,6 +457,7 @@
 <script src="./details.js"></script>
 <script src="./compare.js"></script>
 <script src="./diff.js"></script>
+<script src="./languages.js"></script>
 <script src="./app.js"></script>
 
 </body>

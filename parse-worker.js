@@ -13,6 +13,31 @@ self.document = {
 importScripts("./categories.js", "./npc-data.js", "./parser.js", "./diff.js");
 
 self.onmessage = event => {
+  // "All languages" mode: one extra language, reduced to card ID, name and
+  // text (see languages.js). The main dumps never take this path.
+  if (event.data && event.data.languageRaw !== undefined) {
+    const { id, languageRaw, languageCode } = event.data;
+
+    try {
+      const sections = parseWildsDump(languageRaw, languageCode).filter(section => !section.isOldVersion);
+      const npcMap = typeof NPC_MAP !== "undefined" ? NPC_MAP : {};
+
+      self.postMessage({
+        id,
+        ok: true,
+        rows: buildWildsEntries(sections, npcMap).map(entry => [
+          entry.uid,
+          entry.name || "",
+          entry.text || entry.raw || ""
+        ])
+      });
+    } catch (error) {
+      self.postMessage({ id, ok: false, error: String(error && error.stack || error) });
+    }
+
+    return;
+  }
+
   const { id, enRaw, jpRaw, keepFileKeys } = event.data;
 
   try {
